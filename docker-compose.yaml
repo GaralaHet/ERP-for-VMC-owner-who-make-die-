@@ -1,0 +1,11 @@
+services:
+  molding-app:
+    build: .
+    container_name: JB-ERP
+    environment:
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "4400:3000"
+    restart: unless-stopped
