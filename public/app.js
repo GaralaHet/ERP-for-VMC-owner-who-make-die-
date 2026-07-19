@@ -1,7 +1,10 @@
 let state = { user: null, tab: 'dies' };
+let csrfToken = '';
 
 async function api(url, options = {}) {
-  const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  if (csrfToken && options.method && options.method !== 'GET') headers['x-csrf-token'] = csrfToken;
+  const r = await fetch(url, { ...options, headers });
   if (r.status === 401) return (location.href = '/login');
   if (!r.ok) throw new Error((await r.json()).error || 'Request failed');
   return r.json();
@@ -26,6 +29,7 @@ async function loadSession() {
   const s = await api('/api/session');
   if (!s.authenticated) return (location.href = '/login');
   state.user = s.user;
+  csrfToken = s.csrfToken || '';
   document.getElementById('who').textContent = `${s.user.name || s.user.username} (${s.user.role})`;
 }
 

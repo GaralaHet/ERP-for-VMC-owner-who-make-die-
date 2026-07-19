@@ -4,6 +4,7 @@ const bodyParser = require('body-parser');
 const bcrypt = require('bcryptjs');
 const XLSX = require('xlsx');
 const path = require('path');
+const crypto = require('crypto');
 const { load, save, nextId } = require('./db');
 
 const app = express();
@@ -41,10 +42,31 @@ app.use(session({
   secret: process.env.SESSION_SECRET || 'molding-factory-secret',
   resave: false,
   saveUninitialized: false,
-  cookie: { httpOnly: true, sameSite: 'lax' }
+  cookie: {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure: process.env.COOKIE_SECURE === 'true'
+  }
 }));
 
 app.use('/public', express.static(path.join(__dirname, 'public')));
+
+const ipBucket = new Map();
+function rateLimit(req, res, next) {
+  const now = Date.now();
+  const key = `${req.ip}:${req.path}`;
+  const item = ipBucket.get(key) || { count: 0, resetAt: now + 60_000 };
+  if (now > item.resetAt) {
+    item.count = 0;
+    item.resetAt = now + 60_000;
+  }
+  item.count += 1;
+  ipBucket.set(key, item);
+  if (item.count > 240) return res.status(429).json({ error: 'Too many requests' });
+  next();
+}
+
+app.use(rateLimit);
 
 function canonical(input) {
   return String(input || '').trim().toLowerCase();
@@ -88,6 +110,17 @@ function authRequired(req, res, next) {
   next();
 }
 
+function csrfGuard(req, res, next) {
+  if (!req.session.csrfToken) req.session.csrfToken = crypto.randomBytes(24).toString('hex');
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') return next();
+  if (req.path === '/api/login') return next();
+  const token = req.headers['x-csrf-token'];
+  if (!token || token !== req.session.csrfToken) return res.status(403).json({ error: 'Invalid CSRF token' });
+  next();
+}
+
+app.use(csrfGuard);
+
 function requirePermission(domain, action) {
   return (req, res, next) => {
     const user = req.session.user;
@@ -102,6 +135,35 @@ function requirePermission(domain, action) {
 function safeNumber(v, fallback = 0) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
+}
+
+function sanitizeInput(value) {
+  if (Array.isArray(value)) return value.map(sanitizeInput);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  Object.keys(value).forEach(key => {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+    out[key] = sanitizeInput(value[key]);
+  });
+  return out;
+}
+
+function assignSafe(target, source) {
+  if (!source || typeof source !== 'object') return target;
+  Object.keys(source).forEach(key => {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
+    target[key] = source[key];
+  });
+  return target;
+}
+
+function replaceCaseInsensitive(str, find, replaceWith) {
+  const src = String(str || '');
+  const target = String(find || '');
+  if (!target) return src;
+  const idx = src.toUpperCase().indexOf(target.toUpperCase());
+  if (idx < 0) return src;
+  return `${src.slice(0, idx)}${replaceWith}${src.slice(idx + target.length)}`;
 }
 
 function evaluateFormula(equation, values) {
@@ -155,9 +217,8 @@ function applyDieCode(baseCode, dieCode) {
   if (!input) return '';
   const diePrefixMatch = String(dieCode || '').trim().match(/^([A-Za-z]+)\d+$/);
   const prefixPattern = diePrefixMatch ? `${diePrefixMatch[1]}0` : 'JBD0';
-  const re = new RegExp(prefixPattern, 'i');
-  if (re.test(input)) return input.replace(re, dieCode);
-  if (/JBD0/i.test(input)) return input.replace(/JBD0/ig, dieCode);
+  if (input.toUpperCase().includes(prefixPattern.toUpperCase())) return replaceCaseInsensitive(input, prefixPattern, dieCode);
+  if (input.toUpperCase().includes('JBD0')) return replaceCaseInsensitive(input, 'JBD0', dieCode);
   return `${input}-${dieCode}`;
 }
 
@@ -177,16 +238,17 @@ function calcDieOrderStatus(order) {
   return 'Die created';
 }
 
-app.get('/login', (req, res) => res.sendFile(path.join(__dirname, 'public', 'login.html')));
-app.get('/', (req, res) => {
+app.get('/login', rateLimit, (req, res) => res.redirect('/public/login.html'));
+app.get('/', rateLimit, (req, res) => {
   if (!req.session.user) return res.redirect('/login');
-  return res.sendFile(path.join(__dirname, 'public', 'app.html'));
+  return res.redirect('/public/app.html');
 });
 
 app.post('/api/login', (req, res) => {
   const data = load();
-  const username = canonical(req.body.username);
-  const password = req.body.password;
+  const body = sanitizeInput(req.body);
+  const username = canonical(body.username);
+  const password = body.password;
 
   const user = (data.users || []).find(u => canonical(u.username) === username);
   if (!user || !passwordMatches(user, password)) {
@@ -203,7 +265,8 @@ app.post('/api/logout', authRequired, (req, res) => {
 
 app.get('/api/session', (req, res) => {
   if (!req.session.user) return res.json({ authenticated: false });
-  res.json({ authenticated: true, user: req.session.user });
+  if (!req.session.csrfToken) req.session.csrfToken = crypto.randomBytes(24).toString('hex');
+  res.json({ authenticated: true, user: req.session.user, csrfToken: req.session.csrfToken });
 });
 
 app.get('/api/constants', authRequired, (req, res) => {
@@ -214,11 +277,12 @@ app.get('/api/dies/suggest/:prefix', authRequired, requirePermission('orders', '
   const prefix = String(req.params.prefix || '').toUpperCase();
   if (!DIE_PREFIXES.includes(prefix)) return res.status(400).json({ error: 'Invalid prefix' });
   const data = load();
-  const pattern = new RegExp(`^${prefix}(\\d+)$`, 'i');
   let max = 0;
   (data.dies || []).forEach(d => {
-    const m = String(d.code || '').toUpperCase().match(pattern);
-    if (m) max = Math.max(max, Number(m[1]));
+    const code = String(d.code || '').toUpperCase();
+    if (!code.startsWith(prefix)) return;
+    const suffix = code.slice(prefix.length);
+    if (/^\d+$/.test(suffix)) max = Math.max(max, Number(suffix));
   });
   res.json({ suggestion: `${prefix}${max + 1}` });
 });
@@ -247,11 +311,12 @@ app.get('/api/dies/:id/detail', authRequired, requirePermission('dies', 'read'),
 
 app.post('/api/orders/:id/create-die', authRequired, requirePermission('orders', 'write'), (req, res) => {
   const data = load();
+  const body = sanitizeInput(req.body);
   const orderId = Number(req.params.id);
   const order = (data.orders || []).find(o => o.id === orderId);
   if (!order) return res.status(404).json({ error: 'Order not found' });
 
-  const dieCode = String(req.body.dieCode || '').trim();
+  const dieCode = String(body.dieCode || '').trim();
   if (!dieCode) return res.status(400).json({ error: 'Die code required' });
 
   order.dieNo = dieCode;
@@ -261,16 +326,16 @@ app.post('/api/orders/:id/create-die', authRequired, requirePermission('orders',
     id: nextId(data.dies),
     orderId,
     code: dieCode,
-    name: req.body.dieName || order.dieName || 'Untitled Die',
+    name: body.dieName || order.dieName || 'Untitled Die',
     company: order.company,
     qty: order.qty,
-    note: req.body.note || order.note || '',
-    urgent: !!req.body.urgent,
+    note: body.note || order.note || '',
+    urgent: !!body.urgent,
     createdAt: new Date().toISOString()
   };
   data.dies.push(die);
 
-  const parts = Array.isArray(req.body.parts) ? req.body.parts : [];
+  const parts = Array.isArray(body.parts) ? body.parts : [];
   parts.forEach(p => {
     const code = applyDieCode(p.code || p.name || 'PART', dieCode);
     data.parts.push({
@@ -291,14 +356,15 @@ app.post('/api/orders/:id/create-die', authRequired, requirePermission('orders',
 
 app.post('/api/logs/start', authRequired, requirePermission('logs', 'write'), (req, res) => {
   const data = load();
-  const partId = Number(req.body.partId);
-  const startTime = req.body.startTime || new Date().toISOString();
+  const body = sanitizeInput(req.body);
+  const partId = Number(body.partId);
+  const startTime = body.startTime || new Date().toISOString();
 
   const log = {
     id: nextId(data.logs),
     partId,
-    setupNumber: req.body.setupNumber || '',
-    machineNo: req.body.machineNo || '',
+    setupNumber: body.setupNumber || '',
+    machineNo: body.machineNo || '',
     operatorId: req.session.user.id,
     operatorName: req.session.user.name,
     status: 'running',
@@ -313,6 +379,7 @@ app.post('/api/logs/start', authRequired, requirePermission('logs', 'write'), (r
 
 app.post('/api/logs/:id/pause', authRequired, requirePermission('pauses', 'write'), (req, res) => {
   const data = load();
+  const body = sanitizeInput(req.body);
   const logId = Number(req.params.id);
   const log = (data.logs || []).find(l => l.id === logId);
   if (!log) return res.status(404).json({ error: 'Log not found' });
@@ -321,9 +388,9 @@ app.post('/api/logs/:id/pause', authRequired, requirePermission('pauses', 'write
   const pause = {
     id: nextId(data.pauses),
     logId,
-    pauseTime: req.body.pauseTime || new Date().toISOString(),
+    pauseTime: body.pauseTime || new Date().toISOString(),
     resumeTime: null,
-    reason: req.body.reason || ''
+    reason: body.reason || ''
   };
   data.pauses.push(pause);
   log.status = 'paused';
@@ -333,10 +400,11 @@ app.post('/api/logs/:id/pause', authRequired, requirePermission('pauses', 'write
 
 app.post('/api/logs/:id/resume/:pauseId', authRequired, requirePermission('pauses', 'write'), (req, res) => {
   const data = load();
+  const body = sanitizeInput(req.body);
   const log = (data.logs || []).find(l => l.id === Number(req.params.id));
   const pause = (data.pauses || []).find(p => p.id === Number(req.params.pauseId) && p.logId === Number(req.params.id));
   if (!log || !pause) return res.status(404).json({ error: 'Log/pause not found' });
-  pause.resumeTime = req.body.resumeTime || new Date().toISOString();
+  pause.resumeTime = body.resumeTime || new Date().toISOString();
   log.status = 'running';
   save(data);
   res.json({ ok: true, pause, log });
@@ -344,10 +412,11 @@ app.post('/api/logs/:id/resume/:pauseId', authRequired, requirePermission('pause
 
 app.post('/api/logs/:id/stop', authRequired, requirePermission('logs', 'write'), (req, res) => {
   const data = load();
+  const body = sanitizeInput(req.body);
   const log = (data.logs || []).find(l => l.id === Number(req.params.id));
   if (!log) return res.status(404).json({ error: 'Log not found' });
 
-  const endTime = req.body.endTime || new Date().toISOString();
+  const endTime = body.endTime || new Date().toISOString();
   const startTs = new Date(log.startTime).getTime();
   const endTs = new Date(endTime).getTime();
   if (endTs < startTs) return res.status(400).json({ error: 'End time cannot be earlier than start time' });
@@ -364,7 +433,7 @@ app.post('/api/logs/:id/stop', authRequired, requirePermission('logs', 'write'),
 
 app.post('/api/bom/calculate', authRequired, requirePermission('bom', 'write'), (req, res) => {
   const data = load();
-  const line = computeBomLine({ ...req.body }, data);
+  const line = computeBomLine(sanitizeInput(req.body), data);
   res.json(line);
 });
 
@@ -491,7 +560,9 @@ app.post('/api/:collection', authRequired, (req, res) => {
   if (!hasPermission(req.session.user.role, `${domain}:write`)) return res.status(403).json({ error: 'Permission denied' });
 
   const data = load();
-  const payload = { ...req.body, id: nextId(data[collection] || []) };
+  const body = sanitizeInput(req.body);
+  const payload = assignSafe({}, body);
+  payload.id = nextId(data[collection] || []);
 
   if (collection === 'users') {
     if (!payload.passwordPlain) return res.status(400).json({ error: 'Password required' });
@@ -529,16 +600,18 @@ app.put('/api/:collection/:id', authRequired, (req, res) => {
   if (!hasPermission(req.session.user.role, `${domain}:write`)) return res.status(403).json({ error: 'Permission denied' });
 
   const data = load();
+  const body = sanitizeInput(req.body);
   const arr = data[collection] || [];
   const id = Number(req.params.id);
   const idx = arr.findIndex(x => Number(x.id) === id);
   if (idx === -1) return res.status(404).json({ error: 'Record not found' });
 
-  const old = arr[idx];
-  const updated = { ...old, ...req.body, id: old.id };
+  const updated = arr[idx];
+  assignSafe(updated, body);
+  updated.id = id;
 
-  if (collection === 'users' && req.body.passwordPlain) {
-    updated.passwordHash = hashPassword(req.body.passwordPlain);
+  if (collection === 'users' && body.passwordPlain) {
+    updated.passwordHash = hashPassword(body.passwordPlain);
   }
 
   if (collection === 'orders') {
@@ -556,12 +629,11 @@ app.put('/api/:collection/:id', authRequired, (req, res) => {
     computeBomLine(updated, data);
   }
 
-  if (collection === 'parts' && req.body.code) {
+  if (collection === 'parts' && body.code) {
     const die = (data.dies || []).find(d => d.id === Number(updated.dieId));
-    if (die) updated.code = applyDieCode(req.body.code, die.code);
+    if (die) updated.code = applyDieCode(body.code, die.code);
   }
 
-  arr[idx] = updated;
   save(data);
   res.json(updated);
 });
